@@ -1,0 +1,393 @@
+//! Every change that a user can make to a map.
+
+use crate::json::Json;
+use crate::model::{names, Doc, Link, Sheet, Topic, Tree, MAX_LEVELS};
+use crate::outline;
+use crate::style;
+
+const MAX_TOPICS: usize = 20_000;
+const MAX_TEXT: usize = 20_000;
+
+type Answer = Result<Vec<u32>, String>;
+
+fn fail(message: &str) -> Answer {
+    Err(message.to_string())
+}
+
+fn checked_text(value: String) -> Result<String, String> {
+    if value.len() > MAX_TEXT {
+        return Err("Nội dung quá dài".to_string());
+    }
+    Ok(value)
+}
+
+fn clamp(value: f64) -> f64 {
+    value.max(-100_000.0).min(100_000.0)
+}
+
+/// Those of the topics that aren't inside another of them.
+fn outermost(sheet: &Sheet, ids: &Vec<u32>) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for id in ids.iter() {
+        let Some(topic) = sheet.topics.get(id) else { continue };
+        let parent = topic.parent;
+        let covered = ids.iter().any(|other| parent != 0 && sheet.is_inside(parent, *other));
+        if !covered && !out.contains(id) {
+            out.push(*id);
+        }
+    }
+    out
+}
+
+fn size_of(tree: &Tree) -> usize {
+    let mut count = 1;
+    for child in tree.children.iter() {
+        count += size_of(child);
+    }
+    count
+}
+
+fn insert_all(sheet: &mut Sheet, parent: u32, index: usize, trees: &Vec<Tree>) -> Answer {
+    if !sheet.topics.contains_key(&parent) {
+        return fail("Không tìm thấy chủ đề");
+    }
+    let mut count = sheet.topics.len();
+    let depth = sheet.depth(parent);
+    for tree in trees.iter() {
+        count += size_of(tree);
+        if depth + tree.levels() > MAX_LEVELS {
+            return fail("Nhánh quá sâu");
+        }
+    }
+    if count > MAX_TOPICS {
+        return fail("Bản đồ có quá nhiều chủ đề");
+    }
+    let mut out = Vec::new();
+    for (i, tree) in trees.iter().enumerate() {
+        out.push(sheet.insert_tree(parent, index.saturating_add(i), tree));
+    }
+    Ok(out)
+}
+
+/// Changes that undo skips.
+pub fn is_silent(op: &str) -> bool {
+    op == "copy" || op == "sheet_select"
+}
+
+/// Makes one change, and gives the topics to select after it. On an error the caller drops `doc`.
+pub fn apply(doc: &mut Doc, clipboard: &mut Vec<Tree>, request: &Json) -> Answer {
+    let op = request.str_of("op");
+    match op.as_str() {
+        "title" => {
+            let title = checked_text(request.str_of("text"))?;
+            if title.trim().is_empty() {
+                return fail("Tên không được để trống");
+            }
+            doc.title = title.trim().to_string();
+            return Ok(Vec::new());
+        }
+        "sheet_add" => {
+            let id = doc.next;
+            doc.next += 1;
+            let mut sheet = Sheet::new(id, &format!("{} {}", names(request).sheet, id), names(request).root);
+            if let Some(old) = doc.sheet() {
+                sheet.theme = old.theme.clone();
+            }
+            doc.sheets.push(sheet);
+            doc.active = id;
+            return Ok(vec![1]);
+        }
+        "sheet_select" => {
+            let id = request.id_of("sheet");
+            if !doc.sheets.iter().any(|s| s.id == id) {
+                return fail("Không tìm thấy trang");
+            }
+            doc.active = id;
+            return Ok(Vec::new());
+        }
+        "sheet_copy" => {
+            let id = doc.next;
+            let mut copy = match doc.sheet() {
+                Some(sheet) => sheet.clone(),
+                None => return fail("Không tìm thấy trang"),
+            };
+            doc.next += 1;
+            copy.id = id;
+            copy.title = format!("{} ({})", copy.title, names(request).copy);
+            doc.sheets.push(copy);
+            doc.active = id;
+            return Ok(Vec::new());
+        }
+        "sheet_delete" => {
+            if doc.sheets.len() < 2 {
+                return fail("Bản đồ phải còn ít nhất một trang");
+            }
+            let id = request.id_of("sheet");
+            doc.sheets.retain(|s| s.id != id);
+            if doc.sheet().is_none() {
+                doc.active = match doc.sheets.first() {
+                    Some(sheet) => sheet.id,
+                    None => 0,
+                };
+            }
+            return Ok(Vec::new());
+        }
+        _ => {}
+    }
+    match doc.sheet_mut() {
+        Some(sheet) => apply_to_sheet(sheet, clipboard, op.as_str(), request),
+        None => fail("Không tìm thấy trang"),
+    }
+}
+
+fn apply_to_sheet(sheet: &mut Sheet, clipboard: &mut Vec<Tree>, op: &str, request: &Json) -> Answer {
+    let id = request.id_of("id");
+    let ids = request.ids_of("ids");
+    match op {
+        "sheet_title" => {
+            let title = checked_text(request.str_of("text"))?;
+            if title.trim().is_empty() {
+                return fail("Tên không được để trống");
+            }
+            sheet.title = title.trim().to_string();
+            Ok(Vec::new())
+        }
+        "sheet_set" => {
+            let value = request.str_of("value");
+            let key = request.str_of("key");
+            // The central topic's own choice would hide the sheet's.
+            if key == "structure" || key == "line" {
+                let root = sheet.root;
+                if let Some(topic) = sheet.topics.get_mut(&root) {
+                    topic.style.remove(&key);
+                }
+            }
+            match key.as_str() {
+                "theme" if style::theme(&value).id == value.as_str() => {
+                    sheet.theme = value;
+                    sheet.background = String::new();
+                }
+                "background" if value.is_empty() || style::is_color(&value) => sheet.background = value,
+                "structure" if style::STRUCTURES.contains(&value.as_str()) => sheet.structure = value,
+                "line" if style::LINES.contains(&value.as_str()) => sheet.line = value,
+                _ => return fail("Giá trị không hợp lệ"),
+            }
+            Ok(Vec::new())
+        }
+        "add_child" => insert_all(sheet, id, usize::MAX, &vec![Tree::new(&checked_text(request.str_of("text"))?)]),
+        "add_sibling" => {
+            let parent = match sheet.topics.get(&id) {
+                Some(topic) => topic.parent,
+                None => return fail("Không tìm thấy chủ đề"),
+            };
+            let tree = Tree::new(&checked_text(request.str_of("text"))?);
+            if parent == 0 {
+                return insert_all(sheet, id, usize::MAX, &vec![tree]);
+            }
+            let after = if request.bool_of("before") { 0 } else { 1 };
+            let index = sheet.index_in_parent(id) + after;
+            insert_all(sheet, parent, index, &vec![tree])
+        }
+        "add_parent" => {
+            let (parent, index) = match sheet.topics.get(&id) {
+                Some(topic) if topic.parent != 0 => (topic.parent, sheet.index_in_parent(id)),
+                _ => return fail("Chủ đề này không thể có chủ đề cha"),
+            };
+            let Some(branch) = sheet.copy_branch(id) else { return fail("Không tìm thấy chủ đề") };
+            if sheet.depth(id) + branch.levels() + 1 > MAX_LEVELS {
+                return fail("Nhánh quá sâu");
+            }
+            let made = insert_all(sheet, parent, index, &vec![Tree::new(&request.str_of("text"))])?;
+            if let Some(new) = made.first() {
+                sheet.detach(id);
+                sheet.attach(id, *new, 0);
+            }
+            Ok(made)
+        }
+        "add_floating" => {
+            if sheet.topics.len() >= MAX_TOPICS {
+                return fail("Bản đồ có quá nhiều chủ đề");
+            }
+            let new = sheet.next;
+            sheet.next += 1;
+            let mut topic = Topic::new(new, 0, &checked_text(request.str_of("text"))?);
+            topic.x = clamp(request.num_of("x"));
+            topic.y = clamp(request.num_of("y"));
+            sheet.topics.insert(new, topic);
+            sheet.floating.push(new);
+            Ok(vec![new])
+        }
+        "text" | "note" | "marker" | "collapse" | "boundary" => {
+            let text = checked_text(request.str_of("text"))?;
+            let Some(topic) = sheet.topics.get_mut(&id) else { return fail("Không tìm thấy chủ đề") };
+            match op {
+                "text" => topic.text = text,
+                "note" => topic.note = text,
+                "marker" => topic.marker = text.chars().take(8).collect::<String>(),
+                "collapse" => topic.collapsed = !topic.collapsed && !topic.children.is_empty(),
+                _ => topic.boundary = !topic.boundary,
+            }
+            Ok(vec![id])
+        }
+        "style" => {
+            let key = request.str_of("key");
+            let value = request.str_of("value");
+            if !value.is_empty() && !style::is_valid(&key, &value) {
+                return fail("Giá trị không hợp lệ");
+            }
+            for id in ids.iter() {
+                if let Some(topic) = sheet.topics.get_mut(id) {
+                    if value.is_empty() {
+                        topic.style.remove(&key);
+                    } else {
+                        topic.style.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            Ok(ids)
+        }
+        "style_clear" => {
+            for id in ids.iter() {
+                if let Some(topic) = sheet.topics.get_mut(id) {
+                    topic.style.clear();
+                }
+            }
+            Ok(ids)
+        }
+        "delete" => {
+            let mut next = 0;
+            for id in outermost(sheet, &ids) {
+                if id == sheet.root {
+                    continue;
+                }
+                let parent = sheet.topics.get(&id).map(|t| t.parent).unwrap_or(0);
+                let index = sheet.index_in_parent(id);
+                sheet.remove(id);
+                next = parent;
+                if let Some(topic) = sheet.topics.get(&parent) {
+                    let near = index.min(topic.children.len().saturating_sub(1));
+                    if let Some(sibling) = topic.children.get(near) {
+                        next = *sibling;
+                    }
+                }
+            }
+            if !sheet.topics.contains_key(&next) {
+                next = sheet.root;
+            }
+            Ok(vec![next])
+        }
+        "move" => {
+            let parent = request.id_of("parent");
+            let before = request.id_of("before");
+            let moving = outermost(sheet, &ids);
+            if !sheet.topics.contains_key(&parent) {
+                return fail("Không tìm thấy chủ đề");
+            }
+            for id in moving.iter() {
+                if *id == sheet.root || sheet.is_inside(parent, *id) {
+                    return fail("Không thể chuyển chủ đề vào chính nhánh của nó");
+                }
+                if let Some(branch) = sheet.copy_branch(*id) {
+                    if sheet.depth(parent) + branch.levels() > MAX_LEVELS {
+                        return fail("Nhánh quá sâu");
+                    }
+                }
+            }
+            for id in moving.iter() {
+                if *id == before {
+                    continue;
+                }
+                sheet.detach(*id);
+                let index = match sheet.topics.get(&parent) {
+                    Some(topic) => {
+                        topic.children.iter().position(|c| *c == before).unwrap_or(topic.children.len())
+                    }
+                    None => 0,
+                };
+                sheet.attach(*id, parent, index);
+            }
+            Ok(moving)
+        }
+        "shift" => {
+            let parent = sheet.topics.get(&id).map(|t| t.parent).unwrap_or(0);
+            let index = sheet.index_in_parent(id);
+            let up = request.bool_of("up");
+            if let Some(topic) = sheet.topics.get_mut(&parent) {
+                if up && index > 0 {
+                    topic.children.swap(index, index - 1);
+                } else if !up && index + 1 < topic.children.len() {
+                    topic.children.swap(index, index + 1);
+                }
+            }
+            Ok(vec![id])
+        }
+        "float" => {
+            if id == sheet.root || !sheet.topics.contains_key(&id) {
+                return fail("Không thể tách chủ đề này");
+            }
+            sheet.detach(id);
+            sheet.floating.push(id);
+            if let Some(topic) = sheet.topics.get_mut(&id) {
+                topic.parent = 0;
+                topic.x = clamp(request.num_of("x"));
+                topic.y = clamp(request.num_of("y"));
+            }
+            Ok(vec![id])
+        }
+        "copy" => {
+            clipboard.clear();
+            for id in outermost(sheet, &ids) {
+                if let Some(tree) = sheet.copy_branch(id) {
+                    clipboard.push(tree);
+                }
+            }
+            Ok(ids)
+        }
+        "paste" => {
+            if clipboard.is_empty() {
+                return fail("Chưa có gì để dán");
+            }
+            insert_all(sheet, id, usize::MAX, clipboard)
+        }
+        "paste_text" => {
+            let text = request.str_of("text");
+            let trees = outline::read(&text);
+            if trees.is_empty() {
+                return fail("Chưa có gì để dán");
+            }
+            insert_all(sheet, id, usize::MAX, &trees)
+        }
+        "duplicate" => {
+            let parent = match sheet.topics.get(&id) {
+                Some(topic) if topic.parent != 0 => topic.parent,
+                _ => return fail("Không thể nhân đôi chủ đề này"),
+            };
+            let Some(tree) = sheet.copy_branch(id) else { return fail("Không tìm thấy chủ đề") };
+            let index = sheet.index_in_parent(id) + 1;
+            insert_all(sheet, parent, index, &vec![tree])
+        }
+        "link_add" => {
+            let (from, to) = (request.id_of("from"), request.id_of("to"));
+            if from == to || !sheet.topics.contains_key(&from) || !sheet.topics.contains_key(&to) {
+                return fail("Hãy chọn hai chủ đề khác nhau");
+            }
+            let new = sheet.next;
+            sheet.next += 1;
+            sheet.links.push(Link { id: new, from, to, text: String::new() });
+            Ok(vec![from])
+        }
+        "link_text" => {
+            let text = checked_text(request.str_of("text"))?;
+            match sheet.links.iter_mut().find(|l| l.id == id) {
+                Some(link) => link.text = text,
+                None => return fail("Không tìm thấy liên kết"),
+            }
+            Ok(Vec::new())
+        }
+        "link_delete" => {
+            sheet.links.retain(|l| l.id != id);
+            Ok(Vec::new())
+        }
+        _ => fail("Thao tác không hợp lệ"),
+    }
+}

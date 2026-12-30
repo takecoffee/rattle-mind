@@ -1,0 +1,96 @@
+//! Reads and writes maps as indented text or Markdown.
+
+use crate::model::{Sheet, Tree, MAX_LEVELS};
+
+struct Line {
+    level: usize,
+    text: String,
+}
+
+/// Each line is a topic. Headings come above list items, and deeper indents come below.
+fn lines(text: &str) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    for raw in text.lines() {
+        let mut indent = 0;
+        for c in raw.chars() {
+            match c {
+                ' ' => indent += 1,
+                '\t' => indent += 4,
+                _ => break,
+            }
+        }
+        let mut rest = raw.trim();
+        let mut key = 100 + indent;
+        let hashes = rest.chars().take_while(|c| *c == '#').count();
+        if hashes > 0 && hashes < 7 && rest.chars().nth(hashes) == Some(' ') {
+            key = hashes;
+            rest = rest[hashes..].trim();
+        }
+        for bullet in ["- ", "* ", "+ ", "• "] {
+            if rest.starts_with(bullet) {
+                rest = rest[bullet.len()..].trim();
+                break;
+            }
+        }
+        if rest.is_empty() {
+            continue;
+        }
+        while let Some(last) = open.last() {
+            if *last < key {
+                break;
+            }
+            open.pop();
+        }
+        out.push(Line { level: open.len().min(MAX_LEVELS / 2), text: rest.to_string() });
+        open.push(key);
+    }
+    out
+}
+
+fn build(lines: &Vec<Line>, at: &mut usize, level: usize) -> Vec<Tree> {
+    let mut out = Vec::new();
+    while let Some(line) = lines.get(*at) {
+        if line.level < level {
+            break;
+        }
+        let mut tree = Tree::new(&line.text);
+        *at += 1;
+        tree.children = build(lines, at, level + 1);
+        out.push(tree);
+    }
+    out
+}
+
+pub fn read(text: &str) -> Vec<Tree> {
+    let lines = lines(text);
+    let mut at = 0;
+    build(&lines, &mut at, 0)
+}
+
+fn write_topic(sheet: &Sheet, id: u32, level: usize, out: &mut String) {
+    if let Some(topic) = sheet.topics.get(&id) {
+        let text = topic.text.replace("\n", " ");
+        if level == 0 {
+            out.push_str(&format!("# {}\n\n", text));
+        } else {
+            for _ in 1..level {
+                out.push_str("  ");
+            }
+            out.push_str(&format!("- {}\n", text));
+        }
+        for child in topic.children.iter() {
+            write_topic(sheet, *child, level + 1, out);
+        }
+    }
+}
+
+pub fn write(sheet: &Sheet) -> String {
+    let mut out = String::new();
+    write_topic(sheet, sheet.root, 0, &mut out);
+    for id in sheet.floating.iter() {
+        out.push('\n');
+        write_topic(sheet, *id, 0, &mut out);
+    }
+    out
+}

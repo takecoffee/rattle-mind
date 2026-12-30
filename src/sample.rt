@@ -1,0 +1,72 @@
+//! The map that a first run starts with.
+//! A mark at the end of a line sets that topic's style.
+
+use crate::model::{Doc, Sheet, Tree};
+use crate::outline;
+
+const BRANCHES: &str = "
+1. Ideas
+\tBrainstorm
+\t\tWrite everything down
+\t\tGroup what belongs together
+\t\tPick the best three !yellow
+2. Goals
+\tThis month
+\tThis year
+\tWhy it matters
+3. Plan
+\tSteps
+\t\tResearch
+\t\tDraft
+\t\tReview
+\tDeadline: Friday !red
+4. Resources
+\tBooks
+\tPeople
+\tTools
+5. Review
+\tWhat went well
+\tWhat to change
+";
+
+const FLOATING: &str = "
+Floating Topic
+\tNext step? !diamond
+\t\tStart small
+\t\tAsk for feedback
+\tParking lot !box
+\t\tIdeas for later
+";
+
+fn apply_marks(tree: &mut Tree) {
+    let marks = [
+        (" !red", "color", "#ff5f57"),
+        (" !yellow", "color", "#f5d547"),
+        (" !box", "shape", "rect"),
+        (" !diamond", "shape", "diamond"),
+    ];
+    for (mark, key, value) in marks {
+        if tree.topic.text.ends_with(mark) {
+            tree.topic.text = tree.topic.text.replace(mark, "");
+            tree.topic.style.insert(key.to_string(), value.to_string());
+        }
+    }
+    for child in tree.children.iter_mut() {
+        apply_marks(child);
+    }
+}
+
+pub fn doc() -> Doc {
+    let mut sheet = Sheet::new(1, "Tree Chart", "My Project");
+    for mut tree in outline::read(BRANCHES) {
+        apply_marks(&mut tree);
+        sheet.insert_tree(1, usize::MAX, &tree);
+    }
+    for mut tree in outline::read(FLOATING) {
+        apply_marks(&mut tree);
+        tree.topic.x = 700.0;
+        tree.topic.y = 80.0;
+        sheet.insert_tree(0, 0, &tree);
+    }
+    Doc { title: "Getting Started".to_string(), sheets: vec![sheet], active: 1, next: 2 }
+}

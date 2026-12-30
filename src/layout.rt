@@ -1,0 +1,706 @@
+//! Places topics, and draws the lines between them.
+//!
+//! Each branch is laid out alone, as a block whose own topic is at (0, 0), and then moved into place.
+
+use crate::json::Json;
+use crate::model::Sheet;
+use crate::style;
+use std::collections::BTreeMap;
+
+#[derive(Clone)]
+struct Spot {
+    id: u32,
+    x: f64,
+    y: f64,
+    /// Its size, which in a table is that of its cell.
+    w: f64,
+    h: f64,
+    /// The side of its parent that the topic hangs from.
+    from: String,
+    /// The side that its own children hang from.
+    grows: String,
+}
+
+#[derive(Clone)]
+struct Area {
+    id: u32,
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+struct Block {
+    spots: Vec<Spot>,
+    boundaries: Vec<Area>,
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+impl Block {
+    /// Moves another block, and adds it to this one.
+    fn take(&mut self, other: Block, dx: f64, dy: f64) {
+        for mut spot in other.spots {
+            spot.x += dx;
+            spot.y += dy;
+            self.spots.push(spot);
+        }
+        for area in other.boundaries {
+            self.boundaries.push(Area {
+                id: area.id,
+                left: area.left + dx,
+                top: area.top + dy,
+                right: area.right + dx,
+                bottom: area.bottom + dy,
+            });
+        }
+        self.left = self.left.min(other.left + dx);
+        self.top = self.top.min(other.top + dy);
+        self.right = self.right.max(other.right + dx);
+        self.bottom = self.bottom.max(other.bottom + dy);
+    }
+}
+
+struct Layout<'a> {
+    sheet: &'a Sheet,
+    sizes: &'a BTreeMap<u32, (f64, f64)>,
+    underlined: BTreeMap<u32, bool>,
+}
+
+const BOUNDARY: f64 = 10.0;
+/// How far a fishbone's bones lean for each step up or down, and where they meet a topic's box.
+const LEAN: f64 = 0.45;
+const JOINT: f64 = 20.0;
+
+impl<'a> Layout<'a> {
+    fn size(&self, id: u32) -> (f64, f64) {
+        match self.sizes.get(&id) {
+            Some(size) => *size,
+            None => (80.0, 24.0),
+        }
+    }
+
+    /// How far down a topic its lines meet it.
+    fn anchor(&self, id: u32) -> f64 {
+        let (_, h) = self.size(id);
+        if self.underlined.get(&id) == Some(&true) { h } else { h / 2.0 }
+    }
+
+    fn block(&self, id: u32, structure: &str, is_top: bool) -> Block {
+        let (w, h) = self.size(id);
+        let mut block =
+            Block { spots: Vec::new(), boundaries: Vec::new(), left: 0.0, top: 0.0, right: w, bottom: h };
+        let topic = match self.sheet.topics.get(&id) {
+            Some(topic) => topic,
+            None => return block,
+        };
+        let mut grows = topic.own("structure").unwrap_or(structure.to_string());
+        if grows == "map" && !is_top {
+            grows = "right".to_string();
+        }
+        block.spots.push(Spot { id, x: 0.0, y: 0.0, w, h, from: String::new(), grows: grows.clone() });
+        if !topic.collapsed && !topic.children.is_empty() {
+            let wide = if is_top { 48.0 } else { 28.0 };
+            let gap = if is_top { 26.0 } else { 9.0 };
+            match grows.as_str() {
+                "map" => {
+                    let blocks = self.blocks(&topic.children, "right");
+                    let total: f64 = blocks.iter().map(|(_, b)| b.bottom - b.top + gap).sum();
+                    let mut right = Vec::new();
+                    let mut left = Vec::new();
+                    let mut used = 0.0;
+                    for (child, b) in blocks {
+                        let height = b.bottom - b.top + gap;
+                        if right.is_empty() || (left.is_empty() && used + height / 2.0 < total / 2.0) {
+                            right.push((child, b));
+                        } else {
+                            left.push(child);
+                        }
+                        used += height;
+                    }
+                    self.beside(&mut block, id, right, "right", wide, gap);
+                    let left = self.blocks(&left, "left");
+                    self.beside(&mut block, id, left, "left", wide, gap);
+                }
+                "down" => self.below(&mut block, id, self.blocks(&topic.children, "down"), gap),
+                "brace" => {
+                    let blocks = self.blocks(&topic.children, "brace");
+                    self.beside(&mut block, id, blocks, "right", 36.0, gap);
+                }
+                "timeline" => self.timeline(&mut block, id, &topic.children),
+                "fishbone" => self.fishbone(&mut block, id, &topic.children),
+                "table" => self.table(&mut block, &topic.children),
+                "matrix" => self.matrix(&mut block, &topic.children),
+                "tree" => self.indented(&mut block, id, self.blocks(&topic.children, "tree"), gap),
+                side => {
+                    let blocks = self.blocks(&topic.children, side);
+                    self.beside(&mut block, id, blocks, side, wide, gap);
+                }
+            }
+        }
+        if topic.boundary {
+            surround(&mut block, id);
+        }
+        block
+    }
+
+    /// The children that show.
+    fn shown(&self, id: u32) -> Vec<u32> {
+        match self.sheet.topics.get(&id) {
+            Some(topic) if !topic.collapsed => topic.children.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Children stand in turn above and below a line that runs right from the parent.
+    fn timeline(&self, block: &mut Block, id: u32, children: &Vec<u32>) {
+        let axis = self.anchor(id);
+        let start = self.size(id).0 + 36.0;
+        let mut ends = [start, start];
+        let mut last = start - 40.0;
+        for (i, (_, mut b)) in self.blocks(children, "right").into_iter().enumerate() {
+            let side = i % 2;
+            if let Some(spot) = b.spots.first_mut() {
+                spot.from = "timeline".to_string();
+            }
+            let x = (ends[side] - b.left).max(last + 40.0);
+            let y = if side == 0 { axis - 26.0 - b.bottom } else { axis + 26.0 - b.top };
+            last = x;
+            ends[side] = x + b.right + 24.0;
+            block.take(b, x, y);
+        }
+        block.top = block.top.min(axis);
+        block.bottom = block.bottom.max(axis);
+    }
+
+    /// Like a timeline, but each child is at the end of a leaning bone, which holds its own children.
+    fn fishbone(&self, block: &mut Block, id: u32, children: &Vec<u32>) {
+        let axis = self.anchor(id);
+        let start = self.size(id).0 + 30.0;
+        let mut ends = [start, start];
+        let mut last = start - 34.0;
+        for (i, child) in children.iter().enumerate() {
+            let side = i % 2;
+            let up = side == 0;
+            let mut b = self.bone(*child, up);
+            let (_, h) = self.size(*child);
+            // How far the spine is from the child's box.
+            let reach = if up { b.bottom + 12.0 - h } else { 12.0 - b.top };
+            let foot = JOINT - reach * LEAN;
+            b.left = b.left.min(foot);
+            let x = (ends[side] - b.left).max(last + 34.0 - foot);
+            let y = if up { axis - h - reach } else { axis + reach };
+            last = x + foot;
+            ends[side] = x + b.right + 22.0;
+            block.take(b, x, y);
+        }
+    }
+
+    fn bone(&self, id: u32, up: bool) -> Block {
+        let side = if up { "bone-up" } else { "bone-down" };
+        let from = if up { "fish-up" } else { "fish-down" };
+        let topic = match self.sheet.topics.get(&id) {
+            Some(topic) => topic,
+            None => return self.block(id, "right", false),
+        };
+        if topic.own("structure").is_some() {
+            let mut b = self.block(id, "right", false);
+            if let Some(spot) = b.spots.first_mut() {
+                spot.from = from.to_string();
+            }
+            return b;
+        }
+        let (w, h) = self.size(id);
+        let mut block =
+            Block { spots: Vec::new(), boundaries: Vec::new(), left: 0.0, top: 0.0, right: w, bottom: h };
+        block.spots.push(Spot { id, x: 0.0, y: 0.0, w, h, from: from.to_string(), grows: "bone".to_string() });
+        let blocks = self.blocks(&self.shown(id), "right");
+        let total: f64 = blocks.iter().map(|(_, b)| b.bottom - b.top + 8.0).sum();
+        let mut y = if up { h + 10.0 } else { -2.0 - total };
+        for (_, mut b) in blocks {
+            if let Some(spot) = b.spots.first_mut() {
+                spot.from = side.to_string();
+            }
+            let height = b.bottom - b.top;
+            // The bone is furthest right at the end that is nearer to the box.
+            let away = if up { y - h } else { -(y + height) };
+            let x = JOINT - away * LEAN + 16.0 - b.left;
+            let dy = y - b.top;
+            block.take(b, x, dy);
+            y += height + 8.0;
+        }
+        if topic.boundary {
+            surround(&mut block, id);
+        }
+        block
+    }
+
+    /// The width that siblings' names share, where any of them has children beside it.
+    fn name_width(&self, siblings: &Vec<u32>) -> f64 {
+        let mut most = 0.0f64;
+        for id in siblings.iter() {
+            if !self.shown(*id).is_empty() {
+                most = most.max(self.size(*id).0);
+            }
+        }
+        most
+    }
+
+    /// The least size of a row of cells: a topic, and to its right those below it.
+    fn cell_size(&self, id: u32, name: f64) -> (f64, f64) {
+        let (w, h) = self.size(id);
+        let children = self.shown(id);
+        if children.is_empty() {
+            return (w, h + 8.0);
+        }
+        let inner = self.name_width(&children);
+        let mut wide = 0.0f64;
+        let mut high = 0.0;
+        for child in children.iter() {
+            let (cw, ch) = self.cell_size(*child, inner);
+            wide = wide.max(cw);
+            high += ch;
+        }
+        (name + wide, high.max(h + 8.0))
+    }
+
+    fn put_cell(&self, block: &mut Block, id: u32, x: f64, y: f64, w: f64, h: f64, name: f64) {
+        let children = self.shown(id);
+        let own = if children.is_empty() { w } else { name };
+        block.spots.push(Spot { id, x, y, w: own, h, from: "cell".to_string(), grows: "cell".to_string() });
+        let inner = self.name_width(&children);
+        let sizes: Vec<f64> = children.iter().map(|c| self.cell_size(*c, inner).1).collect();
+        let used: f64 = sizes.iter().sum();
+        let spare = (h - used) / (children.len().max(1) as f64);
+        let mut top = y;
+        for (child, high) in children.iter().zip(sizes) {
+            self.put_cell(block, *child, x + own, top, w - own, high + spare, inner);
+            top += high + spare;
+        }
+        if self.sheet.topics.get(&id).map(|t| t.boundary).unwrap_or(false) {
+            block.boundaries.push(Area { id, left: x + 2.0, top: y + 2.0, right: x + w - 2.0, bottom: y + h - 2.0 });
+        }
+    }
+
+    /// The parent is a table's heading, and each child is a row.
+    fn table(&self, block: &mut Block, children: &Vec<u32>) {
+        let name = self.name_width(children);
+        let mut wide = block.right;
+        for child in children.iter() {
+            wide = wide.max(self.cell_size(*child, name).0);
+        }
+        let mut y = block.bottom;
+        for child in children.iter() {
+            let high = self.cell_size(*child, name).1;
+            self.put_cell(block, *child, 0.0, y, wide, high, name);
+            y += high;
+        }
+        head(block, wide, y);
+    }
+
+    /// The parent is a table's heading, each child heads a column, and its children are the rows.
+    fn matrix(&self, block: &mut Block, children: &Vec<u32>) {
+        let mut top = 0.0f64;
+        let mut rows: Vec<f64> = Vec::new();
+        let mut widths = Vec::new();
+        for child in children.iter() {
+            let (w, h) = self.size(*child);
+            top = top.max(h + 8.0);
+            let cells = self.shown(*child);
+            let name = self.name_width(&cells);
+            let mut wide = w;
+            for (i, cell) in cells.iter().enumerate() {
+                let (cw, ch) = self.cell_size(*cell, name);
+                wide = wide.max(cw);
+                if i < rows.len() {
+                    rows[i] = rows[i].max(ch);
+                } else {
+                    rows.push(ch);
+                }
+            }
+            widths.push(wide);
+        }
+        let used: f64 = widths.iter().sum();
+        let spare = ((block.right - used) / (children.len().max(1) as f64)).max(0.0);
+        let start = block.bottom;
+        let high: f64 = rows.iter().sum();
+        let mut x = 0.0;
+        for (child, width) in children.iter().zip(widths) {
+            let wide = width + spare;
+            block.spots.push(Spot {
+                id: *child, x, y: start, w: wide, h: top, from: "cell".to_string(), grows: "cell".to_string(),
+            });
+            let cells = self.shown(*child);
+            let name = self.name_width(&cells);
+            let mut y = start + top;
+            for (cell, row) in cells.iter().zip(rows.iter()) {
+                self.put_cell(block, *cell, x, y, wide, *row, name);
+                y += *row;
+            }
+            if self.sheet.topics.get(child).map(|t| t.boundary).unwrap_or(false) {
+                block.boundaries.push(Area {
+                    id: *child, left: x + 2.0, top: start + 2.0, right: x + wide - 2.0, bottom: start + top + high - 2.0,
+                });
+            }
+            x += wide;
+        }
+        head(block, x, start + top + high);
+    }
+
+    fn blocks(&self, children: &Vec<u32>, structure: &str) -> Vec<(u32, Block)> {
+        let mut out = Vec::new();
+        for child in children.iter() {
+            let mut block = self.block(*child, structure, false);
+            if let Some(spot) = block.spots.first_mut() {
+                spot.from = structure.to_string();
+            }
+            out.push((*child, block));
+        }
+        out
+    }
+
+    /// Stacks the children to the left or right, with the parent level with their middle.
+    fn beside(&self, block: &mut Block, id: u32, children: Vec<(u32, Block)>, side: &str, wide: f64, gap: f64) {
+        let (w, _) = self.size(id);
+        let mut y = 0.0;
+        let mut offsets = Vec::new();
+        let mut first = 0.0;
+        let mut last = 0.0;
+        for (i, (child, b)) in children.iter().enumerate() {
+            let offset = y - b.top;
+            offsets.push(offset);
+            last = offset + self.anchor(*child);
+            if i == 0 {
+                first = last;
+            }
+            y += b.bottom - b.top + gap;
+        }
+        let shift = self.anchor(id) - (first + last) / 2.0;
+        for ((_, b), offset) in children.into_iter().zip(offsets) {
+            let x = if side == "left" { -wide - b.right } else { w + wide - b.left };
+            block.take(b, x, offset + shift);
+        }
+    }
+
+    fn below(&self, block: &mut Block, id: u32, children: Vec<(u32, Block)>, gap: f64) {
+        let (w, h) = self.size(id);
+        let mut x = 0.0;
+        let mut offsets = Vec::new();
+        let mut first = 0.0;
+        let mut last = 0.0;
+        for (i, (child, b)) in children.iter().enumerate() {
+            let offset = x - b.left;
+            offsets.push(offset);
+            last = offset + self.size(*child).0 / 2.0;
+            if i == 0 {
+                first = last;
+            }
+            x += b.right - b.left + gap + 8.0;
+        }
+        let shift = w / 2.0 - (first + last) / 2.0;
+        for ((_, b), offset) in children.into_iter().zip(offsets) {
+            let y = h + 36.0 - b.top;
+            block.take(b, offset + shift, y);
+        }
+    }
+
+    fn indented(&self, block: &mut Block, id: u32, children: Vec<(u32, Block)>, gap: f64) {
+        let (_, h) = self.size(id);
+        let mut y = h + gap + 4.0;
+        for (_, b) in children {
+            let height = b.bottom - b.top;
+            let dx = 34.0 - b.left;
+            let dy = y - b.top;
+            block.take(b, dx, dy);
+            y += height + gap;
+        }
+    }
+}
+
+fn surround(block: &mut Block, id: u32) {
+    block.left -= BOUNDARY;
+    block.top -= BOUNDARY;
+    block.right += BOUNDARY;
+    block.bottom += BOUNDARY;
+    block.boundaries.push(Area {
+        id,
+        left: block.left,
+        top: block.top,
+        right: block.right,
+        bottom: block.bottom,
+    });
+}
+
+/// Widens a table's heading to the whole table.
+fn head(block: &mut Block, wide: f64, bottom: f64) {
+    if let Some(spot) = block.spots.first_mut() {
+        spot.w = wide;
+    }
+    block.right = wide;
+    block.bottom = bottom;
+}
+
+/// A curly brace whose point is at (x, y), and whose arms end at `top` and `bottom`.
+fn brace(x: f64, y: f64, top: f64, bottom: f64) -> String {
+    let y = y.max(top + 2.0).min(bottom - 2.0);
+    let (m, e) = (x + 8.0, x + 16.0);
+    let a = 8.0f64.min((y - top) / 2.0);
+    let b = 8.0f64.min((bottom - y) / 2.0);
+    format!(
+        "M{} {} Q{} {} {} {} L{} {} Q{} {} {} {} Q{} {} {} {} L{} {} Q{} {} {} {}",
+        n(e), n(top), n(m), n(top), n(m), n(top + a), n(m), n(y - a), n(m), n(y), n(x), n(y),
+        n(m), n(y), n(m), n(y + b), n(m), n(bottom - b), n(m), n(bottom), n(e), n(bottom)
+    )
+}
+
+fn n(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
+}
+
+/// A line that leaves along x, or along y if `flip`, turns halfway, and turns again.
+fn connect(kind: &str, sx: f64, sy: f64, ex: f64, ey: f64, turn: f64, flip: bool) -> String {
+    let p = |a: f64, b: f64| if flip { format!("{} {}", n(b), n(a)) } else { format!("{} {}", n(a), n(b)) };
+    let start = p(sx, sy);
+    let end = p(ex, ey);
+    let across = ey - sy;
+    match kind {
+        "none" => String::new(),
+        "straight" => format!("M{} L{}", start, end),
+        "curve" => {
+            let middle = (sx + ex) / 2.0;
+            format!("M{} C{} {} {}", start, p(middle, sy), p(middle, ey), end)
+        }
+        "arc" if across.abs() >= 0.5 => format!("M{} Q{} {}", start, p(sx, ey), end),
+        "fold" => format!("M{} L{} L{}", start, p(turn, sy), end),
+        "bight" => {
+            let middle = (turn + ex) / 2.0;
+            format!("M{} L{} C{} {} {}", start, p(turn, sy), p(middle, sy), p(middle, ey), end)
+        }
+        _ if across.abs() < 0.5 => format!("M{} L{}", start, end),
+        "rounded" => {
+            let r = 8.0f64.min(across.abs() / 2.0).min((turn - sx).abs()).min((ex - turn).abs());
+            let along = if ex < sx { -r } else { r };
+            let up = if across < 0.0 { -r } else { r };
+            format!(
+                "M{} L{} Q{} {} L{} Q{} {} L{}",
+                start,
+                p(turn - along, sy),
+                p(turn, sy),
+                p(turn, sy + up),
+                p(turn, ey - up),
+                p(turn, ey),
+                p(turn + along, ey),
+                end
+            )
+        }
+        _ => format!("M{} L{} L{} L{}", start, p(turn, sy), p(turn, ey), end),
+    }
+}
+
+/// Where the line from a box's middle to a point leaves the box.
+fn edge(x: f64, y: f64, w: f64, h: f64, tx: f64, ty: f64) -> (f64, f64) {
+    let cx = x + w / 2.0;
+    let cy = y + h / 2.0;
+    let dx = tx - cx;
+    let dy = ty - cy;
+    let sx = if dx.abs() < 0.01 { 1.0e9 } else { (w / 2.0 + 4.0) / dx.abs() };
+    let sy = if dy.abs() < 0.01 { 1.0e9 } else { (h / 2.0 + 4.0) / dy.abs() };
+    let s = sx.min(sy).min(1.0);
+    (cx + dx * s, cy + dy * s)
+}
+
+pub fn arrange(sheet: &Sheet, sizes: &BTreeMap<u32, (f64, f64)>) -> Json {
+    let mut styles = BTreeMap::new();
+    let mut underlined = BTreeMap::new();
+    for (id, _) in sheet.topics.iter() {
+        let style = style::resolve(sheet, *id);
+        let shape = style.get("shape").map(|s| s.clone()).unwrap_or_default();
+        underlined.insert(*id, shape == "underline" || shape == "none");
+        styles.insert(*id, style);
+    }
+    let layout = Layout { sheet, sizes, underlined };
+
+    let mut all = layout.block(sheet.root, &sheet.structure, true);
+    let (w, h) = match all.spots.first() {
+        Some(spot) => (spot.w, spot.h),
+        None => (0.0, 0.0),
+    };
+    for spot in all.spots.iter_mut() {
+        spot.x -= w / 2.0;
+        spot.y -= h / 2.0;
+    }
+    for area in all.boundaries.iter_mut() {
+        area.left -= w / 2.0;
+        area.right -= w / 2.0;
+        area.top -= h / 2.0;
+        area.bottom -= h / 2.0;
+    }
+    all.left -= w / 2.0;
+    all.right -= w / 2.0;
+    all.top -= h / 2.0;
+    all.bottom -= h / 2.0;
+    for id in sheet.floating.iter() {
+        if let Some(topic) = sheet.topics.get(id) {
+            let (x, y) = (topic.x, topic.y);
+            all.take(layout.block(*id, "right", true), x, y);
+        }
+    }
+
+    let mut places = BTreeMap::new();
+    for spot in all.spots.iter() {
+        places.insert(spot.id, (spot.x, spot.y, spot.w, spot.h));
+    }
+    // Where the last child's line left each timeline or spine.
+    let mut ticks: BTreeMap<u32, f64> = BTreeMap::new();
+    let mut nodes = Vec::new();
+    let mut lines = Vec::new();
+    for spot in all.spots.iter() {
+        let (w, h) = (spot.w, spot.h);
+        let is_cell = spot.from == "cell" || (spot.w - layout.size(spot.id).0).abs() > 0.01
+            || (["table", "matrix"].contains(&spot.grows.as_str()) && !layout.shown(spot.id).is_empty());
+        nodes.push(Json::object(vec![
+            ("id", Json::id(spot.id)),
+            ("x", Json::Num(n(spot.x))),
+            ("y", Json::Num(n(spot.y))),
+            ("w", Json::Num(n(w))),
+            ("h", Json::Num(n(h))),
+            ("anchor", Json::Num(n(layout.anchor(spot.id)))),
+            ("grows", Json::text(&spot.grows)),
+            ("cell", Json::Bool(is_cell)),
+        ]));
+        let parent = match sheet.topics.get(&spot.id) {
+            Some(topic) => topic.parent,
+            None => 0,
+        };
+        let (px, py, pw, ph) = match places.get(&parent) {
+            Some(place) => *place,
+            None => continue,
+        };
+        let style = match styles.get(&spot.id) {
+            Some(style) => style,
+            None => continue,
+        };
+        let get = |key: &str| style.get(key).map(|s| s.clone()).unwrap_or_default();
+        let kind = get("line");
+        let ey = spot.y + layout.anchor(spot.id);
+        let sy = py + layout.anchor(parent);
+        let d = match spot.from.as_str() {
+            "cell" => String::new(),
+            _ if kind == "none" => String::new(),
+            "brace" => {
+                // One brace serves all the children, and goes with the first.
+                let kin = layout.shown(parent);
+                if kin.first() != Some(&spot.id) {
+                    continue;
+                }
+                let bottom = match kin.last().and_then(|id| places.get(id)) {
+                    Some(last) => last.1 + last.3,
+                    None => spot.y + h,
+                };
+                brace(px + pw + 6.0, sy, spot.y, bottom)
+            }
+            "timeline" => {
+                let x = spot.x + 14.0;
+                let from = ticks.insert(parent, x).unwrap_or(px + pw);
+                let edge = if spot.y < sy { spot.y + h } else { spot.y };
+                format!("M{} {} L{} {} L{} {}", n(from), n(sy), n(x), n(sy), n(x), n(edge))
+            }
+            "fish-up" | "fish-down" => {
+                let edge = if spot.from == "fish-up" { spot.y + h } else { spot.y };
+                let x = spot.x + JOINT;
+                let foot = x - (sy - edge).abs() * LEAN;
+                let from = ticks.insert(parent, foot).unwrap_or(px + pw);
+                format!("M{} {} L{} {} L{} {}", n(from), n(sy), n(foot), n(sy), n(x), n(edge))
+            }
+            "bone-up" | "bone-down" => {
+                let away = if spot.from == "bone-up" { ey - py - ph } else { py - ey };
+                format!("M{} {} L{} {}", n(px + JOINT - away * LEAN), n(ey), n(spot.x), n(ey))
+            }
+            "left" => connect(&kind, px, sy, spot.x + w, ey, px - 14.0, false),
+            "down" => {
+                let bottom = py + ph;
+                connect(&kind, bottom, px + pw / 2.0, spot.y, spot.x + w / 2.0, bottom + 18.0, true)
+            }
+            "tree" => {
+                let x = px + 14.0;
+                match kind.as_str() {
+                    "none" => String::new(),
+                    "elbow" | "straight" => {
+                        format!("M{} {} L{} {} L{} {}", n(x), n(py + ph), n(x), n(ey), n(spot.x), n(ey))
+                    }
+                    _ => format!(
+                        "M{} {} L{} {} Q{} {} {} {} L{} {}",
+                        n(x), n(py + ph), n(x), n(ey - 8.0), n(x), n(ey), n(x + 8.0), n(ey), n(spot.x), n(ey)
+                    ),
+                }
+            }
+            _ => connect(&kind, px + pw, sy, spot.x, ey, px + pw + 14.0, false),
+        };
+        if !d.is_empty() {
+            lines.push(Json::object(vec![
+                ("to", Json::id(spot.id)),
+                ("d", Json::Str(d)),
+                ("color", Json::Str(get("lineColor"))),
+                ("width", Json::Str(get("lineWidth"))),
+            ]));
+        }
+    }
+
+    let mut boundaries = Vec::new();
+    for area in all.boundaries.iter() {
+        let color = match styles.get(&area.id) {
+            Some(style) => style.get("lineColor").map(|s| s.clone()).unwrap_or_default(),
+            None => String::new(),
+        };
+        boundaries.push(Json::object(vec![
+            ("id", Json::id(area.id)),
+            ("x", Json::Num(n(area.left))),
+            ("y", Json::Num(n(area.top))),
+            ("w", Json::Num(n(area.right - area.left))),
+            ("h", Json::Num(n(area.bottom - area.top))),
+            ("color", Json::Str(color)),
+        ]));
+    }
+
+    let mut links = Vec::new();
+    for link in sheet.links.iter() {
+        let (a, b) = match (places.get(&link.from), places.get(&link.to)) {
+            (Some(a), Some(b)) => (*a, *b),
+            _ => continue,
+        };
+        let (aw, ah) = (a.2, a.3);
+        let (bw, bh) = (b.2, b.3);
+        let (ax, ay) = (a.0 + aw / 2.0, a.1 + ah / 2.0);
+        let (bx, by) = (b.0 + bw / 2.0, b.1 + bh / 2.0);
+        // The bend is to one side of the straight line, by a fifth of its length.
+        let cx = (ax + bx) / 2.0 - (by - ay) * 0.2;
+        let cy = (ay + by) / 2.0 + (bx - ax) * 0.2;
+        let (sx, sy) = edge(a.0, a.1, aw, ah, cx, cy);
+        let (ex, ey) = edge(b.0, b.1, bw, bh, cx, cy);
+        links.push(Json::object(vec![
+            ("id", Json::id(link.id)),
+            ("text", Json::text(&link.text)),
+            ("d", Json::Str(format!("M{} {} Q{} {} {} {}", n(sx), n(sy), n(cx), n(cy), n(ex), n(ey)))),
+            ("x", Json::Num(n(sx / 4.0 + cx / 2.0 + ex / 4.0))),
+            ("y", Json::Num(n(sy / 4.0 + cy / 2.0 + ey / 4.0))),
+        ]));
+    }
+
+    Json::object(vec![
+        ("nodes", Json::Arr(nodes)),
+        ("lines", Json::Arr(lines)),
+        ("boundaries", Json::Arr(boundaries)),
+        ("links", Json::Arr(links)),
+        (
+            "bounds",
+            Json::Arr(vec![
+                Json::Num(n(all.left)),
+                Json::Num(n(all.top)),
+                Json::Num(n(all.right)),
+                Json::Num(n(all.bottom)),
+            ]),
+        ),
+    ])
+}

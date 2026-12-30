@@ -1,0 +1,466 @@
+//! The document: maps hold sheets, and sheets hold topics.
+
+use crate::json::Json;
+use std::collections::BTreeMap;
+
+pub const MAX_LEVELS: usize = 100;
+
+pub type Style = BTreeMap<String, String>;
+
+#[derive(Clone)]
+pub struct Topic {
+    pub id: u32,
+    /// Zero for the central topic and for floating ones.
+    pub parent: u32,
+    pub text: String,
+    pub children: Vec<u32>,
+    pub collapsed: bool,
+    pub boundary: bool,
+    pub note: String,
+    pub marker: String,
+    /// Where a floating topic is. The central topic's middle is at (0, 0).
+    pub x: f64,
+    pub y: f64,
+    pub style: Style,
+}
+
+#[derive(Clone)]
+pub struct Link {
+    pub id: u32,
+    pub from: u32,
+    pub to: u32,
+    pub text: String,
+}
+
+#[derive(Clone)]
+pub struct Sheet {
+    pub id: u32,
+    pub title: String,
+    pub theme: String,
+    pub background: String,
+    pub structure: String,
+    pub line: String,
+    pub root: u32,
+    pub floating: Vec<u32>,
+    pub topics: BTreeMap<u32, Topic>,
+    pub links: Vec<Link>,
+    pub next: u32,
+}
+
+#[derive(Clone)]
+pub struct Doc {
+    pub title: String,
+    pub sheets: Vec<Sheet>,
+    pub active: u32,
+    pub next: u32,
+}
+
+/// A branch that is outside any sheet, as in the clipboard or an imported outline.
+#[derive(Clone)]
+pub struct Tree {
+    pub topic: Topic,
+    pub children: Vec<Tree>,
+}
+
+impl Topic {
+    pub fn new(id: u32, parent: u32, text: &str) -> Topic {
+        Topic {
+            id,
+            parent,
+            text: text.to_string(),
+            children: Vec::new(),
+            collapsed: false,
+            boundary: false,
+            note: String::new(),
+            marker: String::new(),
+            x: 0.0,
+            y: 0.0,
+            style: BTreeMap::new(),
+        }
+    }
+
+    pub fn own(&self, key: &str) -> Option<String> {
+        self.style.get(key).map(|v| v.clone())
+    }
+}
+
+impl Tree {
+    pub fn new(text: &str) -> Tree {
+        Tree { topic: Topic::new(0, 0, text), children: Vec::new() }
+    }
+
+    pub fn levels(&self) -> usize {
+        let mut most = 0;
+        for child in self.children.iter() {
+            most = most.max(child.levels());
+        }
+        most + 1
+    }
+}
+
+impl Sheet {
+    pub fn new(id: u32, title: &str, root_text: &str) -> Sheet {
+        let mut topics = BTreeMap::new();
+        topics.insert(1, Topic::new(1, 0, root_text));
+        Sheet {
+            id,
+            title: title.to_string(),
+            theme: "ocean".to_string(),
+            background: String::new(),
+            structure: "right".to_string(),
+            line: "elbow".to_string(),
+            root: 1,
+            floating: Vec::new(),
+            topics,
+            links: Vec::new(),
+            next: 2,
+        }
+    }
+
+    pub fn depth(&self, id: u32) -> usize {
+        let mut depth = 0;
+        let mut at = id;
+        while let Some(topic) = self.topics.get(&at) {
+            if topic.parent == 0 || depth > MAX_LEVELS * 2 {
+                break;
+            }
+            at = topic.parent;
+            depth += 1;
+        }
+        depth
+    }
+
+    pub fn is_inside(&self, id: u32, ancestor: u32) -> bool {
+        let mut at = id;
+        let mut steps = 0;
+        while at != 0 && steps < MAX_LEVELS * 2 {
+            if at == ancestor {
+                return true;
+            }
+            at = match self.topics.get(&at) {
+                Some(topic) => topic.parent,
+                None => 0,
+            };
+            steps += 1;
+        }
+        false
+    }
+
+    pub fn index_in_parent(&self, id: u32) -> usize {
+        let parent = match self.topics.get(&id) {
+            Some(topic) => topic.parent,
+            None => 0,
+        };
+        match self.topics.get(&parent) {
+            Some(topic) => topic.children.iter().position(|c| *c == id).unwrap_or(0),
+            None => 0,
+        }
+    }
+
+    /// Takes a topic from its parent or the floating list, but leaves it in `topics`.
+    pub fn detach(&mut self, id: u32) {
+        let parent = match self.topics.get(&id) {
+            Some(topic) => topic.parent,
+            None => 0,
+        };
+        if let Some(topic) = self.topics.get_mut(&parent) {
+            topic.children.retain(|c| *c != id);
+        }
+        self.floating.retain(|c| *c != id);
+    }
+
+    pub fn attach(&mut self, id: u32, parent: u32, index: usize) {
+        if let Some(topic) = self.topics.get_mut(&parent) {
+            let at = index.min(topic.children.len());
+            topic.children.insert(at, id);
+            topic.collapsed = false;
+        } else {
+            self.floating.push(id);
+        }
+        if let Some(topic) = self.topics.get_mut(&id) {
+            topic.parent = parent;
+        }
+    }
+
+    pub fn branch(&self, id: u32, out: &mut Vec<u32>) {
+        if let Some(topic) = self.topics.get(&id) {
+            out.push(id);
+            for child in topic.children.iter() {
+                self.branch(*child, out);
+            }
+        }
+    }
+
+    pub fn copy_branch(&self, id: u32) -> Option<Tree> {
+        let topic = self.topics.get(&id)?;
+        let mut children = Vec::new();
+        for child in topic.children.iter() {
+            if let Some(tree) = self.copy_branch(*child) {
+                children.push(tree);
+            }
+        }
+        Some(Tree { topic: topic.clone(), children })
+    }
+
+    pub fn insert_tree(&mut self, parent: u32, index: usize, tree: &Tree) -> u32 {
+        let id = self.next;
+        self.next += 1;
+        let mut topic = tree.topic.clone();
+        topic.id = id;
+        topic.parent = 0;
+        topic.children = Vec::new();
+        self.topics.insert(id, topic);
+        self.attach(id, parent, index);
+        for child in tree.children.iter() {
+            self.insert_tree(id, usize::MAX, child);
+        }
+        if tree.topic.collapsed {
+            if let Some(topic) = self.topics.get_mut(&id) {
+                topic.collapsed = true;
+            }
+        }
+        id
+    }
+
+    pub fn remove(&mut self, id: u32) {
+        let mut gone = Vec::new();
+        self.branch(id, &mut gone);
+        self.detach(id);
+        for topic in gone.iter() {
+            self.topics.remove(topic);
+        }
+        self.links.retain(|l| !gone.contains(&l.from) && !gone.contains(&l.to));
+    }
+}
+
+/// The names that new maps and sheets start with, in the user's language.
+pub struct Names {
+    pub map: &'static str,
+    pub sheet: &'static str,
+    pub root: &'static str,
+    pub main: &'static str,
+    pub copy: &'static str,
+}
+
+pub fn names(request: &Json) -> Names {
+    if request.str_of("lang") == "en" {
+        Names { map: "New map", sheet: "Map", root: "Central Topic", main: "Main Topic", copy: "copy" }
+    } else {
+        Names {
+            map: "Bản đồ mới",
+            sheet: "Bản đồ",
+            root: "Chủ đề trung tâm",
+            main: "Chủ đề chính",
+            copy: "bản sao",
+        }
+    }
+}
+
+impl Doc {
+    pub fn new(title: &str, names: &Names) -> Doc {
+        let mut sheet = Sheet::new(1, &format!("{} 1", names.sheet), names.root);
+        for i in 1..4 {
+            sheet.insert_tree(1, usize::MAX, &Tree::new(&format!("{} {}", names.main, i)));
+        }
+        Doc { title: title.to_string(), sheets: vec![sheet], active: 1, next: 2 }
+    }
+
+    pub fn sheet(&self) -> Option<&Sheet> {
+        self.sheets.iter().find(|s| s.id == self.active)
+    }
+
+    pub fn sheet_mut(&mut self) -> Option<&mut Sheet> {
+        let active = self.active;
+        self.sheets.iter_mut().find(|s| s.id == active)
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::object(vec![
+            ("format", Json::text("rattle-mind")),
+            ("version", Json::Num(1.0)),
+            ("title", Json::text(&self.title)),
+            ("active", Json::id(self.active)),
+            ("next", Json::id(self.next)),
+            ("sheets", Json::Arr(self.sheets.iter().map(|s| s.to_json()).collect())),
+        ])
+    }
+
+    pub fn from_json(json: &Json) -> Result<Doc, String> {
+        if json.str_of("format") != "rattle-mind" {
+            return Err("Tệp này không phải bản đồ của ứng dụng".to_string());
+        }
+        let mut sheets: Vec<Sheet> = Vec::new();
+        for item in json.list_of("sheets") {
+            let sheet = Sheet::from_json(&item)?;
+            if sheets.iter().any(|s| s.id == sheet.id) {
+                return Err("Tệp có hai trang trùng mã".to_string());
+            }
+            sheets.push(sheet);
+        }
+        let first = match sheets.first() {
+            Some(sheet) => sheet.id,
+            None => return Err("Tệp không có trang nào".to_string()),
+        };
+        let mut active = json.id_of("active");
+        if !sheets.iter().any(|s| s.id == active) {
+            active = first;
+        }
+        let mut next = json.id_of("next");
+        for sheet in sheets.iter() {
+            next = next.max(sheet.id.saturating_add(1));
+        }
+        Ok(Doc { title: json.str_of("title"), sheets, active, next })
+    }
+}
+
+pub fn style_json(style: &Style) -> Json {
+    Json::Obj(style.iter().map(|(k, v)| (k.clone(), Json::text(v))).collect())
+}
+
+impl Sheet {
+    pub fn to_json(&self) -> Json {
+        let mut topics = Vec::new();
+        for (_, t) in self.topics.iter() {
+            topics.push(Json::object(vec![
+                ("id", Json::id(t.id)),
+                ("text", Json::text(&t.text)),
+                ("children", Json::ids(&t.children)),
+                ("collapsed", Json::Bool(t.collapsed)),
+                ("boundary", Json::Bool(t.boundary)),
+                ("note", Json::text(&t.note)),
+                ("marker", Json::text(&t.marker)),
+                ("x", Json::Num(t.x)),
+                ("y", Json::Num(t.y)),
+                ("style", style_json(&t.style)),
+            ]));
+        }
+        Json::object(vec![
+            ("id", Json::id(self.id)),
+            ("title", Json::text(&self.title)),
+            ("theme", Json::text(&self.theme)),
+            ("background", Json::text(&self.background)),
+            ("structure", Json::text(&self.structure)),
+            ("line", Json::text(&self.line)),
+            ("root", Json::id(self.root)),
+            ("floating", Json::ids(&self.floating)),
+            ("links", self.links_json()),
+            ("topics", Json::Arr(topics)),
+        ])
+    }
+
+    pub fn links_json(&self) -> Json {
+        let mut links = Vec::new();
+        for l in self.links.iter() {
+            links.push(Json::object(vec![
+                ("id", Json::id(l.id)),
+                ("from", Json::id(l.from)),
+                ("to", Json::id(l.to)),
+                ("text", Json::text(&l.text)),
+            ]));
+        }
+        Json::Arr(links)
+    }
+
+    /// Reads a sheet, and refuses one whose topics don't form a forest.
+    pub fn from_json(json: &Json) -> Result<Sheet, String> {
+        let mut sheet = Sheet::new(json.id_of("id"), &json.str_of("title"), "");
+        sheet.topics.clear();
+        sheet.root = json.id_of("root");
+        for item in json.list_of("topics") {
+            let id = item.id_of("id");
+            if id == 0 || id > 1_000_000_000 || sheet.topics.contains_key(&id) {
+                return Err("Tệp có chủ đề trùng hoặc sai mã".to_string());
+            }
+            let mut topic = Topic::new(id, 0, &item.str_of("text"));
+            topic.children = item.ids_of("children");
+            topic.collapsed = item.bool_of("collapsed");
+            topic.boundary = item.bool_of("boundary");
+            topic.note = item.str_of("note");
+            topic.marker = item.str_of("marker");
+            topic.x = item.num_of("x");
+            topic.y = item.num_of("y");
+            if let Some(Json::Obj(fields)) = item.field("style") {
+                for (key, value) in fields.iter() {
+                    if let Json::Str(value) = value {
+                        // Files from the first version have only bold or not.
+                        if key == "bold" {
+                            let weight = if value == "1" { "700" } else { "500" };
+                            topic.style.insert("weight".to_string(), weight.to_string());
+                        }
+                        if crate::style::is_valid(key, value) {
+                            topic.style.insert(key.clone(), value.clone());
+                        }
+                    }
+                }
+            }
+            sheet.next = sheet.next.max(id + 1);
+            sheet.topics.insert(id, topic);
+        }
+        sheet.floating = json.ids_of("floating");
+
+        let mut tops = vec![sheet.root];
+        for id in sheet.floating.iter() {
+            tops.push(*id);
+        }
+        let mut queue: Vec<(u32, u32, usize)> = Vec::new();
+        for id in tops {
+            queue.push((id, 0, 0));
+        }
+        let mut seen: BTreeMap<u32, u32> = BTreeMap::new();
+        while let Some((id, parent, depth)) = queue.pop() {
+            if depth > MAX_LEVELS || seen.contains_key(&id) {
+                return Err("Cây chủ đề trong tệp bị hỏng".to_string());
+            }
+            seen.insert(id, parent);
+            match sheet.topics.get(&id) {
+                Some(topic) => {
+                    for child in topic.children.iter() {
+                        queue.push((*child, id, depth + 1));
+                    }
+                }
+                None => return Err("Tệp thiếu một chủ đề".to_string()),
+            }
+        }
+        if seen.len() != sheet.topics.len() {
+            return Err("Tệp có chủ đề không thuộc nhánh nào".to_string());
+        }
+        for (id, parent) in seen.iter() {
+            if let Some(topic) = sheet.topics.get_mut(id) {
+                topic.parent = *parent;
+            }
+        }
+
+        for item in json.list_of("links") {
+            let link = Link {
+                id: item.id_of("id"),
+                from: item.id_of("from"),
+                to: item.id_of("to"),
+                text: item.str_of("text"),
+            };
+            if link.id > 1_000_000_000 {
+                return Err("Tệp có liên kết sai mã".to_string());
+            }
+            if sheet.topics.contains_key(&link.from) && sheet.topics.contains_key(&link.to) {
+                sheet.next = sheet.next.max(link.id + 1);
+                sheet.links.push(link);
+            }
+        }
+        let theme = json.str_of("theme");
+        if crate::style::theme(&theme).id == theme.as_str() {
+            sheet.theme = theme;
+        }
+        let background = json.str_of("background");
+        if crate::style::is_color(&background) {
+            sheet.background = background;
+        }
+        let structure = json.str_of("structure");
+        if crate::style::STRUCTURES.contains(&structure.as_str()) {
+            sheet.structure = structure;
+        }
+        let line = json.str_of("line");
+        if crate::style::LINES.contains(&line.as_str()) {
+            sheet.line = line;
+        }
+        Ok(sheet)
+    }
+}

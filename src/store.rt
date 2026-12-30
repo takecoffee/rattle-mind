@@ -1,0 +1,303 @@
+//! Maps on disk, and the history of those that are open.
+
+use crate::json::{self, Json};
+use crate::model::{names, style_json, Doc, Sheet, Tree};
+use crate::{layout, ops, outline, sample, style};
+use std::collections::BTreeMap;
+use std::fs;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_UNDO: usize = 200;
+
+struct Open {
+    doc: Doc,
+    undo: Vec<Doc>,
+    redo: Vec<Doc>,
+}
+
+pub struct Store {
+    folder: String,
+    open: BTreeMap<String, Open>,
+    clipboard: Vec<Tree>,
+}
+
+type Answer = Result<Json, String>;
+
+fn is_name(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 40 && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
+fn new_name() -> String {
+    let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(time) => time.as_nanos(),
+        Err(_) => 0,
+    };
+    format!("m{}", nanos)
+}
+
+impl Store {
+    pub fn new(folder: &str) -> Result<Store, String> {
+        fs::create_dir_all(folder).map_err(|e| format!("{}: {}", folder, e))?;
+        let mut store =
+            Store { folder: folder.to_string(), open: BTreeMap::new(), clipboard: Vec::new() };
+        if store.names()?.is_empty() {
+            store.add(sample::doc())?;
+        }
+        Ok(store)
+    }
+
+    fn path(&self, id: &str) -> String {
+        format!("{}/{}.json", self.folder, id)
+    }
+
+    fn names(&self) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&self.folder).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(id) = name.strip_suffix(".json") {
+                if is_name(id) {
+                    out.push(id.to_string());
+                }
+            }
+        }
+        out.sort();
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Writes beside the old file and then replaces it, so a crash can't leave half a map.
+    fn save(&self, id: &str, doc: &Doc) -> Result<(), String> {
+        let path = self.path(id);
+        let part = format!("{}.part", path);
+        fs::write(&part, doc.to_json().print().as_bytes()).map_err(|e| format!("Không lưu được: {}", e))?;
+        fs::rename(&part, &path).map_err(|e| format!("Không lưu được: {}", e))
+    }
+
+    fn add(&mut self, doc: Doc) -> Result<String, String> {
+        let id = new_name();
+        self.save(&id, &doc)?;
+        self.open.insert(id.clone(), Open { doc, undo: Vec::new(), redo: Vec::new() });
+        Ok(id)
+    }
+
+    fn load(&mut self, id: &str) -> Result<(), String> {
+        if !is_name(id) {
+            return Err("Mã bản đồ không hợp lệ".to_string());
+        }
+        if !self.open.contains_key(id) {
+            let text = fs::read_to_string(self.path(id)).map_err(|_| "Không mở được bản đồ".to_string())?;
+            let doc = Doc::from_json(&json::parse(&text)?)?;
+            self.open.insert(id.to_string(), Open { doc, undo: Vec::new(), redo: Vec::new() });
+        }
+        Ok(())
+    }
+
+    fn opened(&self, id: &str) -> Result<&Open, String> {
+        self.open.get(id).ok_or("Không mở được bản đồ".to_string())
+    }
+
+    pub fn list(&mut self) -> Answer {
+        let mut maps = Vec::new();
+        for id in self.names()? {
+            // One damaged file must not hide the others.
+            let title = match self.load(&id) {
+                Ok(()) => self.opened(&id)?.doc.title.clone(),
+                Err(_) => continue,
+            };
+            // When the file last changed, in seconds since 1970.
+            let modified = fs::metadata(self.path(&id))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|t| t.as_secs())
+                .unwrap_or(0);
+            maps.push(Json::object(vec![
+                ("id", Json::text(&id)),
+                ("title", Json::text(&title)),
+                ("modified", Json::Num(modified as f64)),
+            ]));
+        }
+        Ok(Json::object(vec![("maps", Json::Arr(maps)), ("themes", style::themes_json())]))
+    }
+
+    pub fn create(&mut self, request: &Json) -> Answer {
+        let text = request.str_of("text");
+        let title = request.str_of("title");
+        let title = if title.trim().is_empty() { names(request).map } else { title.trim() };
+        let doc = match request.str_of("kind").as_str() {
+            "json" => Doc::from_json(&json::parse(&text).map_err(|_| "Tệp JSON không hợp lệ".to_string())?)?,
+            "outline" => {
+                let mut trees = outline::read(&text);
+                let mut root = match trees.len() {
+                    0 => return Err("Tệp không có nội dung".to_string()),
+                    1 => trees.remove(0),
+                    _ => Tree { children: trees, ..Tree::new(title) },
+                };
+                let mut sheet = Sheet::new(1, &format!("{} 1", names(request).sheet), &root.topic.text);
+                for child in root.children.drain(..) {
+                    sheet.insert_tree(1, usize::MAX, &child);
+                }
+                Doc { title: title.to_string(), sheets: vec![sheet], active: 1, next: 2 }
+            }
+            _ => Doc::new(title, &names(request)),
+        };
+        let id = self.add(doc)?;
+        Ok(Json::object(vec![("id", Json::text(&id))]))
+    }
+
+    /// Shows a map that isn't saved, such as a template: its topics, or with `sizes` its layout.
+    pub fn preview(&mut self, request: &Json) -> Answer {
+        let text = request.str_of("text");
+        let doc = Doc::from_json(&json::parse(&text).map_err(|_| "Tệp JSON không hợp lệ".to_string())?)?;
+        let id = "preview";
+        self.open.insert(id.to_string(), Open { doc, undo: Vec::new(), redo: Vec::new() });
+        let result = match request.field("sizes") {
+            Some(_) => self.layout(id, request),
+            None => self.view(id, &Vec::new()),
+        };
+        self.open.remove(id);
+        result
+    }
+
+    /// Deleted maps go to a folder, where they can be found again.
+    pub fn delete(&mut self, id: &str, request: &Json) -> Answer {
+        self.load(id)?;
+        let trash = format!("{}/trash", self.folder);
+        fs::create_dir_all(&trash).map_err(|e| e.to_string())?;
+        fs::rename(self.path(id), format!("{}/{}.json", trash, id)).map_err(|e| e.to_string())?;
+        self.open.remove(id);
+        if self.names()?.is_empty() {
+            self.add(Doc::new(names(request).map, &names(request)))?;
+        }
+        self.list()
+    }
+
+    pub fn view(&mut self, id: &str, select: &Vec<u32>) -> Answer {
+        self.load(id)?;
+        let open = self.opened(id)?;
+        let doc = &open.doc;
+        let sheet = doc.sheet().ok_or("Không tìm thấy trang".to_string())?;
+        let mut topics = Vec::new();
+        for (_, t) in sheet.topics.iter() {
+            let mut branch = Vec::new();
+            if t.collapsed {
+                sheet.branch(t.id, &mut branch);
+            }
+            topics.push(Json::object(vec![
+                ("id", Json::id(t.id)),
+                ("parent", Json::id(t.parent)),
+                ("text", Json::text(&t.text)),
+                ("children", Json::ids(&t.children)),
+                ("collapsed", Json::Bool(t.collapsed)),
+                ("hidden", Json::Num(branch.len().saturating_sub(1) as f64)),
+                ("boundary", Json::Bool(t.boundary)),
+                ("note", Json::text(&t.note)),
+                ("marker", Json::text(&t.marker)),
+                ("own", style_json(&t.style)),
+                ("style", style_json(&style::resolve(sheet, t.id))),
+            ]));
+        }
+        let theme = style::theme(&sheet.theme);
+        let background =
+            if sheet.background.is_empty() { theme.background.to_string() } else { sheet.background.clone() };
+        let mut tabs = Vec::new();
+        for s in doc.sheets.iter() {
+            tabs.push(Json::object(vec![("id", Json::id(s.id)), ("title", Json::text(&s.title))]));
+        }
+        Ok(Json::object(vec![
+            ("map", Json::text(id)),
+            ("title", Json::text(&doc.title)),
+            ("sheets", Json::Arr(tabs)),
+            ("canUndo", Json::Bool(!open.undo.is_empty())),
+            ("canRedo", Json::Bool(!open.redo.is_empty())),
+            ("select", Json::ids(select)),
+            (
+                "sheet",
+                Json::object(vec![
+                    ("id", Json::id(sheet.id)),
+                    ("title", Json::text(&sheet.title)),
+                    ("root", Json::id(sheet.root)),
+                    ("floating", Json::ids(&sheet.floating)),
+                    ("theme", Json::text(&sheet.theme)),
+                    ("background", Json::Str(background)),
+                    ("ink", Json::text(theme.text)),
+                    ("structure", Json::text(&sheet.structure)),
+                    ("line", Json::text(&sheet.line)),
+                    ("topics", Json::Arr(topics)),
+                ]),
+            ),
+        ]))
+    }
+
+    pub fn change(&mut self, id: &str, request: &Json) -> Answer {
+        self.load(id)?;
+        let op = request.str_of("op");
+        let before = self.opened(id)?.doc.clone();
+        let mut select = Vec::new();
+        let after = match op.as_str() {
+            "undo" | "redo" => {
+                let open = self.opened(id)?;
+                let from = if op == "undo" { &open.undo } else { &open.redo };
+                match from.last() {
+                    Some(doc) => doc.clone(),
+                    None => return self.view(id, &select),
+                }
+            }
+            _ => {
+                let mut doc = before.clone();
+                select = ops::apply(&mut doc, &mut self.clipboard, request)?;
+                doc
+            }
+        };
+        // Nothing in memory changes unless the file did.
+        if op != "copy" {
+            self.save(id, &after)?;
+        }
+        if let Some(open) = self.open.get_mut(id) {
+            open.doc = after;
+            match op.as_str() {
+                "undo" => {
+                    open.undo.pop();
+                    open.redo.push(before);
+                }
+                "redo" => {
+                    open.redo.pop();
+                    open.undo.push(before);
+                }
+                _ if ops::is_silent(&op) => {}
+                _ => {
+                    open.undo.push(before);
+                    open.redo.clear();
+                    if open.undo.len() > MAX_UNDO {
+                        open.undo.remove(0);
+                    }
+                }
+            }
+        }
+        self.view(id, &select)
+    }
+
+    pub fn layout(&mut self, id: &str, request: &Json) -> Answer {
+        self.load(id)?;
+        let mut sizes = BTreeMap::new();
+        for item in request.list_of("sizes") {
+            let w = item.num_of("w").max(1.0).min(5000.0);
+            let h = item.num_of("h").max(1.0).min(50_000.0);
+            sizes.insert(item.id_of("id"), (w, h));
+        }
+        let sheet = self.opened(id)?.doc.sheet().ok_or("Không tìm thấy trang".to_string())?;
+        Ok(layout::arrange(sheet, &sizes))
+    }
+
+    pub fn export(&mut self, id: &str, kind: &str) -> Answer {
+        self.load(id)?;
+        let doc = &self.opened(id)?.doc;
+        let text = match (kind, doc.sheet()) {
+            ("json", _) => doc.to_json().print(),
+            ("md", Some(sheet)) => outline::write(sheet),
+            _ => return Err("Định dạng không hợp lệ".to_string()),
+        };
+        Ok(Json::object(vec![("title", Json::text(&doc.title)), ("text", Json::Str(text))]))
+    }
+}

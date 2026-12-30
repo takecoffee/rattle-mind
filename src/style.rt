@@ -1,0 +1,219 @@
+//! Themes, and the style that each topic ends up with.
+
+use crate::json::Json;
+use crate::model::{Sheet, Style};
+use std::collections::BTreeMap;
+
+pub const STRUCTURES: [&str; 10] = [
+    "map", "right", "left", "brace", "down", "tree", "timeline", "fishbone", "table", "matrix",
+];
+pub const LINES: [&str; 8] =
+    ["rounded", "elbow", "straight", "curve", "fold", "arc", "bight", "none"];
+const SHAPES: [&str; 9] = [
+    "underline", "rect", "rounded", "pill", "ellipse", "diamond", "hexagon", "parallel", "none",
+];
+const FONTS: [&str; 7] = [
+    "Open Sans", "Segoe UI", "Arial", "Verdana", "Georgia", "Times New Roman", "Consolas",
+];
+
+pub struct Theme {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub background: &'static str,
+    pub text: &'static str,
+    pub root_fill: &'static str,
+    pub root_text: &'static str,
+    pub root_border: &'static str,
+    /// Main topics are filled with their branch's color, and not underlined.
+    pub filled: bool,
+    pub main_text: &'static str,
+    pub palette: [&'static str; 6],
+}
+
+pub const THEMES: [Theme; 5] = [
+    Theme {
+        id: "ocean", name: "Đại dương", background: "#2b4552", text: "#ffffff",
+        root_fill: "none", root_text: "#f2c866", root_border: "#f2c866",
+        filled: false, main_text: "#ffffff",
+        palette: ["#f2c293", "#e58f5c", "#d98b73", "#3fa796", "#f0a35e", "#e9c46a"],
+    },
+    Theme {
+        id: "paper", name: "Giấy sáng", background: "#fbfaf7", text: "#2a2d34",
+        root_fill: "#2a2d34", root_text: "#ffffff", root_border: "#2a2d34",
+        filled: true, main_text: "#ffffff",
+        palette: ["#c8553d", "#2f7f79", "#8a5a9e", "#b7791f", "#3b6ea8", "#5b7f3a"],
+    },
+    Theme {
+        id: "night", name: "Đêm", background: "#15171c", text: "#e6e8ee",
+        root_fill: "#e6e8ee", root_text: "#15171c", root_border: "#e6e8ee",
+        filled: true, main_text: "#15171c",
+        palette: ["#ff8f70", "#6fd3c0", "#ffd166", "#8fb8ff", "#e39cff", "#a4d977"],
+    },
+    Theme {
+        id: "forest", name: "Rừng", background: "#20342b", text: "#eef3e6",
+        root_fill: "#d9e6a3", root_text: "#20342b", root_border: "#d9e6a3",
+        filled: false, main_text: "#eef3e6",
+        palette: ["#d9e6a3", "#f0b67f", "#8fcf9f", "#f28c81", "#8cc7d4", "#e8d274"],
+    },
+    Theme {
+        id: "mono", name: "Đơn sắc", background: "#ffffff", text: "#1b1b1b",
+        root_fill: "#ffffff", root_text: "#1b1b1b", root_border: "#1b1b1b",
+        filled: false, main_text: "#1b1b1b",
+        palette: ["#1b1b1b", "#1b1b1b", "#1b1b1b", "#1b1b1b", "#1b1b1b", "#1b1b1b"],
+    },
+];
+
+/// The theme of that name, or the first.
+pub fn theme(id: &str) -> &'static Theme {
+    for theme in THEMES.iter() {
+        if theme.id == id {
+            return theme;
+        }
+    }
+    &THEMES[0]
+}
+
+pub fn themes_json() -> Json {
+    let mut out = Vec::new();
+    for t in THEMES.iter() {
+        out.push(Json::object(vec![
+            ("id", Json::text(t.id)),
+            ("name", Json::text(t.name)),
+            ("background", Json::text(t.background)),
+            ("root", Json::text(t.root_border)),
+            ("palette", Json::Arr(t.palette.iter().map(|c| Json::text(c)).collect())),
+        ]));
+    }
+    Json::Arr(out)
+}
+
+pub fn is_color(value: &str) -> bool {
+    value.len() == 7 && value.starts_with('#') && value.chars().skip(1).all(|c| c.is_ascii_hexdigit())
+}
+
+fn in_range(value: &str, low: u32, high: u32) -> bool {
+    match value.parse::<u32>() {
+        Ok(n) => n >= low && n <= high,
+        Err(_) => false,
+    }
+}
+
+pub fn is_valid(key: &str, value: &str) -> bool {
+    match key {
+        "shape" => SHAPES.contains(&value),
+        "structure" => STRUCTURES.contains(&value),
+        "line" => LINES.contains(&value),
+        "font" => FONTS.contains(&value),
+        "align" => ["left", "center", "right"].contains(&value),
+        "fill" | "border" => value == "none" || is_color(value),
+        "color" | "lineColor" => is_color(value),
+        "size" => in_range(value, 8, 96),
+        "borderWidth" | "lineWidth" => in_range(value, 0, 12),
+        "width" => in_range(value, 30, 1200),
+        "weight" => ["300", "400", "500", "600", "700", "800"].contains(&value),
+        "case" => ["none", "upper", "lower", "title"].contains(&value),
+        "borderStyle" => ["solid", "dash", "dot", "none"].contains(&value),
+        "italic" | "underline" | "strike" => value == "1" || value == "0",
+        _ => false,
+    }
+}
+
+/// The color that a topic's branch has, and passes on to the topics below it.
+fn branch_color(sheet: &Sheet, id: u32) -> String {
+    let theme = theme(&sheet.theme);
+    let mut at = id;
+    while let Some(topic) = sheet.topics.get(&at) {
+        if let Some(color) = topic.own("lineColor") {
+            return color;
+        }
+        if topic.parent == 0 {
+            break;
+        }
+        if topic.parent == sheet.root {
+            return theme.palette[sheet.index_in_parent(at) % 6].to_string();
+        }
+        at = topic.parent;
+    }
+    match sheet.floating.iter().position(|f| *f == at) {
+        Some(index) => theme.palette[(index + 5) % 6].to_string(),
+        None => theme.root_border.to_string(),
+    }
+}
+
+/// What a line style is where neither the topic nor any topic above it sets one.
+fn inherited(sheet: &Sheet, id: u32, key: &str, default: &str) -> String {
+    let mut at = id;
+    while let Some(topic) = sheet.topics.get(&at) {
+        if let Some(value) = topic.own(key) {
+            return value;
+        }
+        at = topic.parent;
+    }
+    default.to_string()
+}
+
+pub fn resolve(sheet: &Sheet, id: u32) -> Style {
+    let theme = theme(&sheet.theme);
+    let depth = sheet.depth(id);
+    let is_root = id == sheet.root;
+    let is_main = depth == 1 && !sheet.floating.contains(&top_of(sheet, id));
+    let color = branch_color(sheet, id);
+
+    let mut style: Style = BTreeMap::new();
+    let mut set = |key: &str, value: &str| {
+        style.insert(key.to_string(), value.to_string());
+    };
+    set("font", "Open Sans");
+    set("align", "left");
+    set("italic", "0");
+    set("underline", "0");
+    set("strike", "0");
+    set("borderWidth", "1");
+    set("borderStyle", "solid");
+    set("case", "none");
+    if is_root {
+        set("shape", if theme.filled { "rounded" } else { "rect" });
+        set("fill", theme.root_fill);
+        set("border", theme.root_border);
+        set("color", theme.root_text);
+        set("size", "28");
+        set("weight", "700");
+        set("borderWidth", "2");
+    } else if is_main || depth == 0 {
+        let filled = theme.filled;
+        set("shape", if filled { "rounded" } else { "underline" });
+        set("fill", if filled { color.as_str() } else { "none" });
+        set("border", &color);
+        set("color", theme.main_text);
+        set("size", "18");
+        set("weight", "700");
+    } else {
+        set("shape", "underline");
+        set("fill", "none");
+        set("border", &color);
+        set("color", theme.text);
+        set("size", "14");
+        set("weight", "500");
+    }
+    set("lineColor", &color);
+    set("line", &inherited(sheet, id, "line", &sheet.line));
+    set("lineWidth", &inherited(sheet, id, "lineWidth", "1"));
+
+    if let Some(topic) = sheet.topics.get(&id) {
+        for (key, value) in topic.style.iter() {
+            style.insert(key.clone(), value.clone());
+        }
+    }
+    style
+}
+
+fn top_of(sheet: &Sheet, id: u32) -> u32 {
+    let mut at = id;
+    while let Some(topic) = sheet.topics.get(&at) {
+        if topic.parent == 0 {
+            break;
+        }
+        at = topic.parent;
+    }
+    at
+}

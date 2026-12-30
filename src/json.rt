@@ -1,0 +1,326 @@
+//! A small JSON reader and writer.
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+const MAX_DEPTH: usize = 32;
+
+impl Json {
+    pub fn text(value: &str) -> Json {
+        Json::Str(value.to_string())
+    }
+
+    pub fn id(value: u32) -> Json {
+        Json::Num(value as f64)
+    }
+
+    pub fn ids(values: &[u32]) -> Json {
+        Json::Arr(values.iter().map(|v| Json::id(*v)).collect())
+    }
+
+    pub fn object(fields: Vec<(&str, Json)>) -> Json {
+        Json::Obj(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    }
+
+    pub fn field(&self, name: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(fields) => {
+                for (key, value) in fields.iter() {
+                    if key.as_str() == name {
+                        return Some(value);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn str_of(&self, name: &str) -> String {
+        match self.field(name) {
+            Some(Json::Str(s)) => s.clone(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn num_of(&self, name: &str) -> f64 {
+        match self.field(name) {
+            Some(Json::Num(n)) => *n,
+            _ => 0.0,
+        }
+    }
+
+    pub fn id_of(&self, name: &str) -> u32 {
+        self.num_of(name) as u32
+    }
+
+    pub fn bool_of(&self, name: &str) -> bool {
+        match self.field(name) {
+            Some(Json::Bool(b)) => *b,
+            _ => false,
+        }
+    }
+
+    pub fn list_of(&self, name: &str) -> Vec<Json> {
+        match self.field(name) {
+            Some(Json::Arr(items)) => items.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn ids_of(&self, name: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        for item in self.list_of(name) {
+            if let Json::Num(n) = item {
+                out.push(n as u32);
+            }
+        }
+        out
+    }
+
+    pub fn write(&self, out: &mut String) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(true) => out.push_str("true"),
+            Json::Bool(false) => out.push_str("false"),
+            Json::Num(n) => {
+                if n.is_finite() {
+                    out.push_str(&format!("{}", n));
+                } else {
+                    out.push('0');
+                }
+            }
+            Json::Str(s) => write_text(s, out),
+            Json::Arr(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write(out);
+                }
+                out.push(']');
+            }
+            Json::Obj(fields) => {
+                out.push('{');
+                for (i, (key, value)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_text(key, out);
+                    out.push(':');
+                    value.write(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    pub fn print(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out);
+        out
+    }
+}
+
+fn write_text(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+struct Reader {
+    text: Vec<char>,
+    at: usize,
+}
+
+pub fn parse(text: &str) -> Result<Json, String> {
+    let mut reader = Reader { text: text.chars().collect(), at: 0 };
+    let value = reader.value(0)?;
+    reader.space();
+    if reader.at < reader.text.len() {
+        return Err("unexpected text after the JSON value".to_string());
+    }
+    Ok(value)
+}
+
+impl Reader {
+    fn peek(&self) -> char {
+        match self.text.get(self.at) {
+            Some(c) => *c,
+            None => '\0',
+        }
+    }
+
+    fn space(&mut self) {
+        while matches!(self.peek(), ' ' | '\n' | '\r' | '\t') {
+            self.at += 1;
+        }
+    }
+
+    fn eat(&mut self, c: char) -> Result<(), String> {
+        self.space();
+        if self.peek() == c {
+            self.at += 1;
+            Ok(())
+        } else {
+            Err(format!("expected {} at {}", c, self.at))
+        }
+    }
+
+    fn word(&mut self, word: &str, value: Json) -> Result<Json, String> {
+        for c in word.chars() {
+            if self.peek() != c {
+                return Err(format!("unknown word at {}", self.at));
+            }
+            self.at += 1;
+        }
+        Ok(value)
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > MAX_DEPTH {
+            return Err("JSON is nested too deeply".to_string());
+        }
+        self.space();
+        match self.peek() {
+            'n' => self.word("null", Json::Null),
+            't' => self.word("true", Json::Bool(true)),
+            'f' => self.word("false", Json::Bool(false)),
+            '"' => Ok(Json::Str(self.string()?)),
+            '[' => {
+                self.at += 1;
+                let mut items = Vec::new();
+                self.space();
+                if self.peek() == ']' {
+                    self.at += 1;
+                    return Ok(Json::Arr(items));
+                }
+                loop {
+                    items.push(self.value(depth + 1)?);
+                    self.space();
+                    if self.peek() == ',' {
+                        self.at += 1;
+                    } else {
+                        self.eat(']')?;
+                        return Ok(Json::Arr(items));
+                    }
+                }
+            }
+            '{' => {
+                self.at += 1;
+                let mut fields = Vec::new();
+                self.space();
+                if self.peek() == '}' {
+                    self.at += 1;
+                    return Ok(Json::Obj(fields));
+                }
+                loop {
+                    self.space();
+                    let key = self.string()?;
+                    self.eat(':')?;
+                    let value = self.value(depth + 1)?;
+                    fields.push((key, value));
+                    self.space();
+                    if self.peek() == ',' {
+                        self.at += 1;
+                    } else {
+                        self.eat('}')?;
+                        return Ok(Json::Obj(fields));
+                    }
+                }
+            }
+            _ => self.number(),
+        }
+    }
+
+    fn number(&mut self) -> Result<Json, String> {
+        let mut digits = String::new();
+        while matches!(self.peek(), '0'..='9' | '-' | '+' | '.' | 'e' | 'E') {
+            digits.push(self.peek());
+            self.at += 1;
+        }
+        match digits.parse::<f64>() {
+            Ok(n) if n.is_finite() => Ok(Json::Num(n)),
+            _ => Err(format!("bad number at {}", self.at)),
+        }
+    }
+
+    fn hex(&mut self) -> Result<u32, String> {
+        let mut code = 0u32;
+        for _ in 0..4 {
+            match self.peek().to_digit(16) {
+                Some(d) => code = code * 16 + d,
+                None => return Err("bad \\u escape".to_string()),
+            }
+            self.at += 1;
+        }
+        Ok(code)
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        if self.peek() != '"' {
+            return Err(format!("expected a string at {}", self.at));
+        }
+        self.at += 1;
+        let mut out = String::new();
+        loop {
+            if self.at >= self.text.len() {
+                return Err("a string has no end".to_string());
+            }
+            let c = self.peek();
+            self.at += 1;
+            if c == '"' {
+                return Ok(out);
+            }
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            let e = self.peek();
+            self.at += 1;
+            match e {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'b' => out.push('\u{8}'),
+                'f' => out.push('\u{c}'),
+                '"' | '\\' | '/' => out.push(e),
+                'u' => {
+                    let mut code = self.hex()?;
+                    if code >= 0xD800 && code < 0xDC00 && self.peek() == '\\' {
+                        self.at += 1;
+                        if self.peek() != 'u' {
+                            return Err("bad surrogate pair".to_string());
+                        }
+                        self.at += 1;
+                        let low = self.hex()?;
+                        if low < 0xDC00 || low > 0xDFFF {
+                            return Err("bad surrogate pair".to_string());
+                        }
+                        code = 0x10000 + (code - 0xD800) * 0x400 + (low - 0xDC00);
+                    }
+                    out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                }
+                _ => return Err("bad escape".to_string()),
+            }
+        }
+    }
+}

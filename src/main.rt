@@ -1,0 +1,239 @@
+//! Rattle Mind: a mind map server for one user, on this computer only.
+//!
+//! Usage: rattle-mind PORT DATA_FOLDER WEB_FOLDER
+
+#![dialect(Rust)]
+
+mod json;
+mod layout;
+mod model;
+mod ops;
+mod outline;
+mod sample;
+mod store;
+mod style;
+
+use json::Json;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use store::Store;
+
+const MAX_HEAD: usize = 64 * 1024;
+const MAX_BODY: usize = 16 * 1024 * 1024;
+
+struct Request {
+    method: String,
+    path: String,
+    host: String,
+    origin: String,
+    kind: String,
+    body: Vec<u8>,
+}
+
+struct Response {
+    status: &'static str,
+    kind: &'static str,
+    body: Vec<u8>,
+}
+
+fn bad(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
+    let mut data: Vec<u8> = Vec::new();
+    let mut part = vec![0u8; 16 * 1024];
+    let end = loop {
+        let n = stream.read(&mut part)?;
+        if n == 0 {
+            return Err(bad("closed"));
+        }
+        let from = data.len().saturating_sub(3);
+        data.extend_from_slice(&part[..n]);
+        if let Some(at) = data[from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break from + at + 4;
+        }
+        if data.len() > MAX_HEAD {
+            return Err(bad("headers are too long"));
+        }
+    };
+    let head = String::from_utf8_lossy(&data[..end]).to_string();
+    let mut lines = head.lines();
+    let first = lines.next().unwrap_or("").to_string();
+    let mut words = first.split(' ');
+    let mut request = Request {
+        method: words.next().unwrap_or("").to_string(),
+        path: words.next().unwrap_or("").to_string(),
+        host: String::new(),
+        origin: String::new(),
+        kind: String::new(),
+        body: Vec::new(),
+    };
+    let mut length = 0usize;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else { continue };
+        let value = value.trim().to_string();
+        match name.to_ascii_lowercase().as_str() {
+            "host" => request.host = value,
+            "origin" => request.origin = value,
+            "content-type" => request.kind = value,
+            "content-length" => length = value.parse::<usize>().map_err(|_| bad("bad length"))?,
+            _ => {}
+        }
+    }
+    if length > MAX_BODY {
+        return Err(bad("the body is too long"));
+    }
+    request.body.extend_from_slice(&data[end..]);
+    while request.body.len() < length {
+        let n = stream.read(&mut part)?;
+        if n == 0 {
+            return Err(bad("closed"));
+        }
+        request.body.extend_from_slice(&part[..n]);
+    }
+    request.body.truncate(length);
+    Ok(request)
+}
+
+fn plain(status: &'static str, text: &str) -> Response {
+    Response { status, kind: "text/plain; charset=utf-8", body: text.as_bytes().to_vec() }
+}
+
+fn page(web: &str, name: &str, kind: &'static str) -> Response {
+    match fs::read(format!("{}/{}", web, name)) {
+        Ok(body) => Response { status: "200 OK", kind, body },
+        Err(_) => plain("404 Not Found", "missing file"),
+    }
+}
+
+/// The AI chat's settings from the .env file beside the web folder, read afresh each time.
+fn ai_settings(web: &str) -> Response {
+    let text = fs::read_to_string(format!("{}/../.env", web)).unwrap_or_default();
+    let mut key = String::new();
+    let mut url = String::new();
+    let mut model = String::new();
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let Some((name, value)) = line.split_once('=') else { continue };
+        let value = value.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
+        match name.trim() {
+            "AI_API_KEY" => key = value,
+            "AI_BASE_URL" => url = value,
+            "AI_MODEL" => model = value,
+            _ => {}
+        }
+    }
+    let json = Json::object(vec![("key", Json::Str(key)), ("url", Json::Str(url)), ("model", Json::Str(model))]);
+    Response { status: "200 OK", kind: "application/json", body: json.print().into_bytes() }
+}
+
+fn answer(request: &Request, port: &str, web: &str, store: &Mutex<Store>) -> Response {
+    // Other web sites must not be able to reach the maps, by a renamed host or by a form.
+    let is_local = request.host == format!("localhost:{}", port) || request.host == format!("127.0.0.1:{}", port);
+    if !is_local {
+        return plain("403 Forbidden", "wrong host");
+    }
+    if request.method == "GET" {
+        return match request.path.split('?').next().unwrap_or("") {
+            "/" => page(web, "index.html", "text/html; charset=utf-8"),
+            "/app.js" => page(web, "app.js", "text/javascript; charset=utf-8"),
+            "/home.js" => page(web, "home.js", "text/javascript; charset=utf-8"),
+            "/lang.js" => page(web, "lang.js", "text/javascript; charset=utf-8"),
+            "/logo.svg" => page(web, "logo.svg", "image/svg+xml"),
+            "/style.css" => page(web, "style.css", "text/css; charset=utf-8"),
+            _ => plain("404 Not Found", "not found"),
+        };
+    }
+    if request.method != "POST" {
+        return plain("405 Method Not Allowed", "wrong method");
+    }
+    let same_origin = request.origin.is_empty() || request.origin == format!("http://{}", request.host);
+    if !same_origin || !request.kind.starts_with("application/json") {
+        return plain("403 Forbidden", "wrong origin or type");
+    }
+    let body = match json::parse(&String::from_utf8_lossy(&request.body)) {
+        Ok(body) => body,
+        Err(error) => return plain("400 Bad Request", &error),
+    };
+    if request.path == "/api/ai" {
+        return ai_settings(web);
+    }
+    let id = body.str_of("map");
+    let mut store = match store.lock() {
+        Ok(store) => store,
+        Err(_) => return plain("500 Internal Server Error", "locked"),
+    };
+    let result = match request.path.as_str() {
+        "/api/maps" => store.list(),
+        "/api/preview" => store.preview(&body),
+        "/api/create" => store.create(&body),
+        "/api/delete" => store.delete(&id, &body),
+        "/api/open" => store.view(&id, &Vec::new()),
+        "/api/op" => store.change(&id, &body),
+        "/api/layout" => store.layout(&id, &body),
+        "/api/export" => store.export(&id, &body.str_of("kind")),
+        _ => return plain("404 Not Found", "not found"),
+    };
+    match result {
+        Ok(json) => Response { status: "200 OK", kind: "application/json", body: json.print().into_bytes() },
+        Err(error) => {
+            let json = Json::object(vec![("error", Json::Str(error))]);
+            Response { status: "422 Unprocessable Content", kind: "application/json", body: json.print().into_bytes() }
+        }
+    }
+}
+
+fn serve(mut stream: TcpStream, port: &str, web: &str, store: &Mutex<Store>) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let request = read_request(&mut stream)?;
+    let response = answer(&request, port, web, store);
+    let head = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
+        response.status,
+        response.kind,
+        response.body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&response.body)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 4 {
+        println!("usage: rattle-mind PORT DATA_FOLDER WEB_FOLDER");
+        std::process::exit(2);
+    }
+    let port = args[1].clone();
+    let store = match Store::new(&args[2]) {
+        Ok(store) => Arc::new(Mutex::new(store)),
+        Err(error) => {
+            println!("cannot open the data folder: {}", error);
+            std::process::exit(1);
+        }
+    };
+    let listener = match TcpListener::bind(format!("127.0.0.1:{}", port).as_str()) {
+        Ok(listener) => listener,
+        Err(error) => {
+            println!("cannot listen on port {}: {}", port, error);
+            std::process::exit(1);
+        }
+    };
+    println!("Rattle Mind: http://localhost:{}", port);
+    loop {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(_) => continue,
+        };
+        let (port, web, store) = (port.clone(), args[3].clone(), store.clone());
+        // Browsers open connections early and leave them idle, so each has its own thread.
+        thread::spawn(move || {
+            let _ = serve(stream, &port, &web, &store);
+        });
+    }
+}
